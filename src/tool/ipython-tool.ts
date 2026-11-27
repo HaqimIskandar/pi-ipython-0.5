@@ -116,6 +116,8 @@ export interface IpythonToolOptions {
 	getConfirmEachCell?: () => boolean;
 	/** The cause of a Kernel replacement the model was not told about yet, consuming it. */
 	takeStateLoss?: () => string | undefined;
+	/** Called after a Cell ran (even one that failed): the Kernel may have just booted, so state can be saved. */
+	onCellComplete?: () => void;
 	/** Answers the running Cell's host requests (Bridged calls) with this call's context and signal. */
 	answerHostRequest?: (data: Record<string, unknown>, ctx: ExtensionToolContext, signal: AbortSignal | undefined) => Promise<unknown>;
 	/** Text appended to the model-facing description (the `pi` API and Listed Pi tools), or undefined to leave it unchanged. */
@@ -437,6 +439,7 @@ export function createIpythonTool({
 	getOutputLimits = () => ({}),
 	getConfirmEachCell = () => false,
 	takeStateLoss = () => undefined,
+	onCellComplete = () => undefined,
 	answerHostRequest,
 	describePiTools,
 	startModelCalls,
@@ -490,6 +493,8 @@ export function createIpythonTool({
 					return answerHostRequest(data, ctx, signal);
 				}
 				: undefined;
+			// Whether the Cell reached Python: only then does the Kernel hold new state to save.
+			let ran = false;
 			try {
 				for (;;) {
 					// A dialog may have outlived the Kernel whose state this Cell assumes.
@@ -502,6 +507,7 @@ export function createIpythonTool({
 							onDispatch: live?.start,
 							onOutput: live?.notify,
 						});
+						ran = true;
 						break;
 					} catch (error) {
 						if (!(error instanceof KernelBusyError) || signal?.aborted) {
@@ -526,6 +532,7 @@ export function createIpythonTool({
 				live?.close();
 				// A Model call never outlives its Cell's tool call.
 				modelCalls?.close();
+				if (ran) onCellComplete();
 			}
 			const outputLimits = getOutputLimits();
 			let composed: ReturnType<typeof composeCellText>;

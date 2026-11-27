@@ -22,8 +22,6 @@ export class SnapshotScheduler {
 	private inflight?: Promise<void>;
 	/** A restore is pending: writing now would overwrite the payload that could still be read. */
 	private held = false;
-	/** The next schedule is the one right after a restore, and must not rewrite identical bytes. */
-	private suppressed = false;
 	private disposed = false;
 
 	constructor(private readonly options: SnapshotSchedulerOptions) {}
@@ -31,10 +29,6 @@ export class SnapshotScheduler {
 	/** Ask for a write once the debounce elapses. Repeated calls inside the window coalesce. */
 	schedule(): void {
 		if (this.disposed || this.held) return;
-		if (this.suppressed) {
-			this.suppressed = false;
-			return;
-		}
 		if (this.timer !== undefined || this.inflight !== undefined) return;
 		const debounceMs = this.options.debounceMs ?? SNAPSHOT_DEBOUNCE_MS;
 		const timer = setTimeout(() => {
@@ -58,11 +52,6 @@ export class SnapshotScheduler {
 			});
 		}
 		return this.inflight;
-	}
-
-	/** Drop exactly one upcoming schedule: the write right after an armed restore. */
-	suppressNext(): void {
-		this.suppressed = true;
 	}
 
 	/** Block writes until `release`: a failed restore leaves the payload as the fresher copy. */

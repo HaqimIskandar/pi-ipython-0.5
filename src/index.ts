@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, type SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -8,11 +8,13 @@ import { CellModelCalls, resolveClassifier, resolveModelCallModel } from "./brid
 import { answerHostRequest, bridgedTools } from "./bridge/pi-tools.ts";
 import { effectivePackages, effectivePrelude, hasDefaultPackages, loadConfig, type PiIpythonConfig } from "./config.ts";
 import { ensureKernelPython, kernelPathEnv, resolveProjectPython, RUNTIME_SRC_DIR } from "./kernel/bootstrap.ts";
-import { KernelClient } from "./kernel/client.ts";
+import { KernelClient, type KernelStateResult, type KernelStateSkip, type KernelSnapshotTarget } from "./kernel/client.ts";
 import { hostJournalPath, reapDeadHosts } from "./kernel/orphans.ts";
 import { extendSystemPrompt, modelCallsSection, piToolsSection } from "./prompt/system-prompt.ts";
 import { preludeNames } from "./kernel/prelude.ts";
 import { BackgroundNotices, isCancelledBackgroundNotice } from "./session/background-notices.ts";
+import { SnapshotScheduler } from "./kernel/snapshot-scheduler.ts";
+import { manifestPathIn, snapshotPathIn, stateDirIn } from "./session/state-dir.ts";
 import { createIpythonTool, IPYTHON_TOOL_NAME, kernelBootstrapCode, STATE_LOST_NOTICE } from "./tool/ipython-tool.ts";
 
 export { STATE_LOST_NOTICE };
@@ -32,7 +34,15 @@ export default function piIpython(pi: ExtensionAPI): void {
 	/** The session's state directory: Command logs live in it, and it is deleted when the session shuts down. */
 	const stateDir = newStateDir();
 	/** A Python-state notice pi has not persisted yet; `sent` once a request has carried it. */
-	let pendingStateNotice: { content: string; id: string; timestamp: number; sent: boolean } | undefined;
+	let pendingStateNotice: { content: string; customType: string; id: string; timestamp: number; sent: boolean } | undefined;
+	/** Where this session's snapshot lives, and whether the next Kernel boots from it (ADR 0009). */
+	let snapshotTarget: (KernelSnapshotTarget & { restore: boolean }) | undefined;
+	/** A restore is armed for the first Kernel only: a Kernel replaced later must not resurrect old state. */
+	let restoreArmed = false;
+	/** A State-loss notice was withheld at session start because a snapshot existed: the boot decides. */
+	let deferredStateLoss = false;
+	let scheduler: SnapshotScheduler | undefined;
+	let reportedSnapshotError: string | undefined;
 	/** Cause of a Kernel replacement the model has not been told about. */
 	let unannouncedStateLoss: string | undefined;
 	/** Python-state notices queued but never sent when their Kernel was replaced: dropped from context. */
@@ -70,6 +80,47 @@ export default function piIpython(pi: ExtensionAPI): void {
 	});
 	const hostHandlers = notices.hostHandlers;
 
+	/** Queue a Python-state notice for the next request, replacing one not yet carried. */
+	const queueStateNotice = (content: string, customType: string = PYTHON_STATE_TYPE) => {
+		voidPendingStateNotice();
+		pendingStateNotice = { content, customType, id: randomUUID(), timestamp: Date.now(), sent: false };
+		// Persist immediately when idle; during a run pi defers this until turn-end.
+		pi.sendMessage(
+			{ customType: pendingStateNotice.customType, content, display: false, details: { noticeId: pendingStateNotice.id } },
+			{ triggerTurn: false },
+		);
+	};
+
+	/**
+	 * After a Cell that may have started the Kernel: report what the boot-time restore did, then
+	 * schedule the debounced write. A failed restore holds the scheduler so the payload survives.
+	 */
+	const onCellComplete = () => {
+		const outcome = kernel?.takeRestoreOutcome();
+		const state = outcome?.state;
+		if (outcome?.error !== undefined) {
+			queueStateNotice(`${STATE_LOST_NOTICE}\n\nThis session's Python snapshot could not be loaded (${outcome.error}); the Kernel started fresh and the saved snapshot is left untouched.`, STATE_LOST_TYPE);
+			// Never write over the payload that a later restore may still read.
+			scheduler?.hold();
+		} else if (state?.reason === "snapshot not found") {
+			// Nothing to read is the normal fresh-session case; a withheld notice still owes the model this.
+			if (deferredStateLoss) queueStateNotice(`${STATE_LOST_NOTICE}\n\nNo Python snapshot was found for this session.`, STATE_LOST_TYPE);
+		} else if (state?.reason !== undefined) {
+			queueStateNotice(`${STATE_LOST_NOTICE}\n\nThis session's Python snapshot could not be loaded (${state.reason}); the Kernel started fresh.`, STATE_LOST_TYPE);
+		} else if (state !== undefined) {
+			queueStateNotice(restoredNotice(state));
+		}
+		scheduler?.schedule();
+	};
+
+	/** The Kernel's boot-time restore target, consuming the one-shot arm. */
+	const snapshotOptions = (): { snapshot?: KernelSnapshotTarget & { restore?: boolean } } => {
+		if (!snapshotTarget) return {};
+		const restore = restoreArmed;
+		restoreArmed = false;
+		return { snapshot: { ...snapshotTarget, restore } };
+	};
+
 	const getOutputLimits = () => config.output;
 
 	const createKernel = (): KernelClient => {
@@ -86,6 +137,7 @@ export default function piIpython(pi: ExtensionAPI): void {
 				cwd,
 				resolvePython: () => resolveProjectPython(cwd),
 				bootstrapCode,
+				...snapshotOptions(),
 				onBootstrapStderr,
 				env: { PYTHONPATH: pythonPath, ...commandLogEnv },
 				journalPath,
@@ -99,6 +151,7 @@ export default function piIpython(pi: ExtensionAPI): void {
 			cwd,
 			resolvePython: async () => (await ensureKernelPython({ pythonVersion: version, packages })).python,
 			bootstrapCode,
+			...snapshotOptions(),
 			onBootstrapStderr,
 			env: { ...kernelPathEnv(), ...commandLogEnv },
 			journalPath,
@@ -127,6 +180,7 @@ export default function piIpython(pi: ExtensionAPI): void {
 			},
 			getOutputLimits,
 			getConfirmEachCell: () => config.confirmEachCell,
+			onCellComplete,
 			takeStateLoss: () => {
 				const cause = unannouncedStateLoss;
 				unannouncedStateLoss = undefined;
@@ -194,6 +248,37 @@ export default function piIpython(pi: ExtensionAPI): void {
 		reapDeadHosts(journalDir);
 		journalPath = hostJournalPath(journalDir);
 
+		// Durable per-session Python state (ADR 0009): written after each Cell, read only when the
+		// Kernel boots into this same session. A fork gets a new id and never restores.
+		scheduler?.dispose();
+		scheduler = undefined;
+		reportedSnapshotError = undefined;
+		const stateTarget = config.snapshot.enabled
+			? (() => {
+				const dir = stateDirIn(getAgentDir(), ctx.sessionManager.getSessionId());
+				return { path: snapshotPathIn(dir), manifestPath: manifestPathIn(dir) };
+			})()
+			: undefined;
+		const willRestore = stateTarget !== undefined && (event.reason === "resume" || event.reason === "startup");
+		snapshotTarget = stateTarget && { ...stateTarget, restore: willRestore };
+		restoreArmed = willRestore;
+		if (stateTarget) {
+			const target = stateTarget;
+			scheduler = new SnapshotScheduler({
+				flush: async () => {
+					const current = kernel;
+					if (!current?.isRunning) return;
+					const result = await current.snapshotState(target);
+					const failure = result.status === "ok" ? undefined : result.error?.evalue ?? "snapshot failed";
+					if (failure !== undefined && failure !== reportedSnapshotError) {
+						reportedSnapshotError = failure;
+						report(`pi-ipython: could not save Python state: ${failure}`, "warning");
+					}
+				},
+				onError: (error) => report(`pi-ipython: could not save Python state: ${error.message}`, "warning"),
+			});
+		}
+
 		// Warm the venv in the background; a build failure resurfaces on the first Cell.
 		warmPackageLabels = undefined;
 		if (config.python.source === "uv") {
@@ -203,8 +288,14 @@ export default function piIpython(pi: ExtensionAPI): void {
 			warmPackageLabels = packages.length > 0 ? warm : Promise.resolve([]);
 		}
 
-		// Summaries can contain Python state even when their Cells are not on this branch.
-		if (["resume", "fork"].includes(event.reason) || mayContainEarlierState(ctx.sessionManager.getBranch())) {
+		// Summaries can contain Python state even when their Cells are not on this branch. A resume whose
+		// saved snapshot exists says nothing yet: the first Cell's restore reports what actually happened.
+		const snapshotOnDisk = snapshotTarget !== undefined && existsSync(snapshotTarget.path);
+		deferredStateLoss = false;
+		if (snapshotOnDisk && event.reason === "resume") {
+			// Deferred to `onCellComplete` (Restored, or the failure that proves state is gone).
+			deferredStateLoss = true;
+		} else if (["resume", "fork"].includes(event.reason) || mayContainEarlierState(ctx.sessionManager.getBranch())) {
 			pi.sendMessage({ customType: STATE_LOST_TYPE, content: STATE_LOST_NOTICE, display: false }, { deliverAs: "nextTurn" });
 		}
 		forceExclusive();
@@ -260,7 +351,7 @@ export default function piIpython(pi: ExtensionAPI): void {
 		const names = listed?.filter((name) => !bootstrapNames.has(name)) ?? null;
 		// A failed listing still gets a notice, unless the Kernel stopped meanwhile.
 		if (names === null && !(kernel === current && current.isRunning)) return;
-		pendingStateNotice = { content: pythonStateNotice(names), id: randomUUID(), timestamp: Date.now(), sent: false };
+		pendingStateNotice = { content: pythonStateNotice(names), customType: PYTHON_STATE_TYPE, id: randomUUID(), timestamp: Date.now(), sent: false };
 		// Persist immediately when idle; during a run pi defers this until turn-end.
 		pi.sendMessage(
 			{ customType: PYTHON_STATE_TYPE, content: pendingStateNotice.content, display: false, details: { noticeId: pendingStateNotice.id } },
@@ -271,9 +362,10 @@ export default function piIpython(pi: ExtensionAPI): void {
 		if (event.reason === "manual") notices.afterManualCompaction();
 	});
 	pi.on("context", (event) => {
-		const noticeId = (m: (typeof event.messages)[number]) => m.role === "custom" && m.customType === PYTHON_STATE_TYPE
-			? (m.details as { noticeId?: string } | undefined)?.noticeId
-			: undefined;
+		const noticeId = (m: (typeof event.messages)[number]) =>
+			m.role === "custom" && (m.customType === PYTHON_STATE_TYPE || m.customType === STATE_LOST_TYPE)
+				? (m.details as { noticeId?: string } | undefined)?.noticeId
+				: undefined;
 		// A notice its Kernel did not outlive must not claim that Python state persisted.
 		const messages = event.messages.filter((m) =>
 			!isCancelledBackgroundNotice(m) && !voidedStateNotices.has(noticeId(m) ?? ""));
@@ -303,7 +395,7 @@ export default function piIpython(pi: ExtensionAPI): void {
 		}
 		return { messages: [...messages, {
 			role: "custom" as const,
-			customType: PYTHON_STATE_TYPE,
+			customType: notice.customType,
 			content: notice.content,
 			display: false,
 			details: { noticeId: notice.id },
@@ -313,6 +405,14 @@ export default function piIpython(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async () => {
 		pendingStateNotice = undefined;
 		notices.drop();
+		// The last Cell's write is debounced: force it before the Kernel (and its namespace) goes.
+		try {
+			await scheduler?.flush();
+		} catch (error) {
+			report(`pi-ipython: final Python-state save failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		}
+		scheduler?.dispose();
+		scheduler = undefined;
 		await kernel?.shutdown();
 		kernel = undefined;
 		rmSync(stateDir, { recursive: true, force: true });
@@ -358,6 +458,36 @@ function pythonStateNotice(names: string[] | null): string {
 	}
 	const detail = listed.length > 0 ? ` These names are still defined: ${listed.join(", ")}.` : "";
 	return `${base}${filtered}${detail}${omittedText(names.length - listed.length)}`;
+}
+
+/** The Restored notice (ADR 0009); names and skips are capped like the compaction notice. */
+function restoredNotice(state: KernelStateResult): string {
+	const base = "[python-state]\n\nThis session's Python snapshot was restored into a fresh Kernel; its variables, functions, and imports are available again.";
+	const render = (names: string[]) => {
+		const listed: string[] = [];
+		for (const name of names) {
+			if (listed.length === STATE_NOTICE_MAX_NAMES) break;
+			listed.push(/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : JSON.stringify(name));
+		}
+		return listed;
+	};
+	const names = render(state.restored ?? []);
+	const omitted = (state.restored?.length ?? 0) - names.length;
+	const detail = names.length > 0 ? ` These names are still defined: ${names.join(", ")}.${omitted > 0 ? ` ${omitted} more omitted; inspect \`globals()\`.` : ""}` : "";
+	const skipped = state.skipped ?? [];
+	const skippedText = skipped.length > 0 ? ` Not restored: ${skipList(skipped)}.` : "";
+	return `${base}${detail}${skippedText}`;
+}
+
+/** `name (reason)` pairs, cut to the notice budget. */
+function skipList(skipped: KernelStateSkip[]): string {
+	const parts: string[] = [];
+	for (const skip of skipped) {
+		if (parts.length === 10) break;
+		parts.push(`${skip.name} (${skip.reason})`);
+	}
+	const more = skipped.length - parts.length;
+	return parts.join(", ") + (more > 0 ? `, ${more} more` : "");
 }
 
 /** Matches messages across requests; `context` handlers get copies, not the same objects. */

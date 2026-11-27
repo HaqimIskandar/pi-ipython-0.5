@@ -69,18 +69,6 @@ describe("SnapshotScheduler", () => {
 		await settled;
 	});
 
-	test("suppressNext drops exactly one schedule", async () => {
-		const flush = vi.fn(async () => {});
-		const s = scheduler(flush);
-		s.suppressNext();
-		s.schedule();
-		await vi.advanceTimersByTimeAsync(SNAPSHOT_DEBOUNCE_MS * 2);
-		expect(flush).not.toHaveBeenCalled();
-
-		s.schedule();
-		await vi.advanceTimersByTimeAsync(SNAPSHOT_DEBOUNCE_MS);
-		expect(flush).toHaveBeenCalledTimes(1);
-	});
 
 	test("hold blocks schedules and flushes until release", async () => {
 		const flush = vi.fn(async () => {});
