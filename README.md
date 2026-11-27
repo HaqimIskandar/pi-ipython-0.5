@@ -339,6 +339,28 @@ Each `prelude.imports` entry must follow these rules:
 - The entry is a single absolute `import …` or `from … import …` statement, without `*`. pi-ipython skips any other entry and warns you.
 - If an import fails when the Kernel starts, such as when the package isn't installed, you get a warning and the other imports still run.
 
+## State survives a restart
+
+Python state outlives a `pi` restart: after each Cell, pi-ipython saves the Kernel's namespace, and a resumed session boots a fresh Kernel from that save (ADR 0009).
+
+- **What is saved.** User-defined top-level names: variables, functions, classes, and imports that do not start with `_`. Private names, bootstrap names (`rlm`, `mcp`, `bash`, `open`, …), and IPython's `In`/`Out` are never saved. A name that cannot be serialised is skipped and named in the Restored notice.
+- **Caps.** 16 MiB per name and 256 MiB per save. Oversized names are skipped rather than truncated, so one huge DataFrame cannot cost you the rest of the namespace.
+- **When.** 1.5 s after the last Cell, and once more when the session shuts down, before the Kernel exits.
+- **Where.** `<agent dir>/pi-ipython/state/<session id>/kernel-state.dill` plus a `kernel-state.json` manifest that lists what was saved.
+- **When it is read.** Only when a Kernel boots for `resume` (or `startup`) of the *same* session id, before the bootstrap runs. A `fork` gets a new session id and starts from a fresh Kernel: a fork never inherits Python state.
+- **If the save cannot be read.** The Kernel starts fresh, the model is told state is gone, and the payload is left untouched — a corrupt save is never overwritten, so you can inspect or salvage it.
+- **Background work is not resumed.** Threads, subprocesses, open files, and network connections do not survive a restart; only the values of names do.
+
+The Restored notice names what came back, so the model does not have to guess:
+
+```
+[python-state]
+
+This session's Python snapshot was restored into a fresh Kernel; its variables, functions, and imports are available again. These names are still defined: answer, double, pd.
+```
+
+Note that this is **dill**: a saved namespace is code and data that Python executes when it restores. Keep the state directory as trusted as the code you run, and disable the feature with `"snapshot": { "enabled": false }` when you do not want it. State written by one machine's Kernels is not portable across Python versions.
+
 ## Packaging and publishing
 
 pi loads `src/index.ts` directly, so the package needs no JavaScript build or bundling step. The npm tarball includes the Python runtime sources and the uv lockfile. uv sets up the Kernel environment separately.
