@@ -292,7 +292,7 @@ export default function piIpython(pi: ExtensionAPI): void {
 		// saved snapshot exists says nothing yet: the first Cell's restore reports what actually happened.
 		const snapshotOnDisk = snapshotTarget !== undefined && existsSync(snapshotTarget.path);
 		deferredStateLoss = false;
-		if (snapshotOnDisk && event.reason === "resume") {
+		if (snapshotOnDisk && willRestore) {
 			// Deferred to `onCellComplete` (Restored, or the failure that proves state is gone).
 			deferredStateLoss = true;
 		} else if (["resume", "fork"].includes(event.reason) || mayContainEarlierState(ctx.sessionManager.getBranch())) {

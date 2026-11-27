@@ -140,3 +140,19 @@ test("snapshot: false writes nothing and never restores", async () => {
 
 	expect(existsSync(SNAPSHOT_DIR(agentDir, sessionId))).toBe(false);
 });
+test("startup that opens an existing session restores without a State-loss notice", async () => {
+	const agentDir = tempAgentDir();
+	const first = await harness({ agentDir });
+	await first.runCells(CELL);
+	const sessionId = first.session.sessionManager.getSessionId();
+	const entries = first.fileEntries();
+	await first.dispose();
+	harnesses.splice(harnesses.indexOf(first), 1);
+
+	const second = await harness({ agentDir, entries, sessionStartEvent: { type: "session_start", reason: "startup" } });
+	const { result, seen } = await runCellSeeing(second, "(answer, double(21))");
+	expect(resultText(result)).toBe("(42, 42)");
+	expect(seen).toContain("restored");
+	expect(seen).not.toContain("ipython_state_lost");
+	expect(existsSync(snapshotPathIn(stateDirIn(agentDir, sessionId)))).toBe(true);
+});
