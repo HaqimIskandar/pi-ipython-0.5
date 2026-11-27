@@ -89,8 +89,43 @@ export interface CellResult {
 	error?: CellError;
 	/** Live names, from a `list_names` request (not a Cell). */
 	names?: string[];
+	/** What a `snapshot` or `restore` request reported (see `KernelClient.snapshotState`). */
+	state?: KernelStateResult;
 	status: "ok" | "error" | "aborted";
 	durationMs: number;
+}
+
+/** One name a snapshot could not save, or a restore could not revive. */
+export interface KernelStateSkip {
+	name: string;
+	/** One line, from the runtime: `TypeError: cannot pickle ...`, a size cap, or a vanished name. */
+	reason: string;
+}
+
+/** The outcome of a snapshot or restore request. */
+export interface KernelStateResult {
+	/** Snapshot: names written. Restore: names revived into the namespace. */
+	saved?: string[];
+	restored?: string[];
+	/** Names the operation could not carry, with the reason each one failed. */
+	skipped?: KernelStateSkip[];
+	failed?: KernelStateSkip[];
+	/** Snapshot: names removed from the namespace (always empty while `prune_oversized` is false). */
+	pruned?: string[];
+	/** Snapshot: payload size in bytes. */
+	bytes?: number;
+	/** Snapshot: user background work was running when it was taken. */
+	background?: boolean;
+	/** Restore: why nothing was restored, when the request itself succeeded. */
+	reason?: string;
+}
+
+/** Where a snapshot is written: the payload and the manifest that describes it. */
+export interface KernelSnapshotTarget {
+	path: string;
+	manifestPath: string;
+	maxBytes?: number;
+	maxVariableBytes?: number;
 }
 
 export interface KernelClientOptions {
@@ -111,6 +146,8 @@ export interface KernelClientOptions {
 	hostHandlers?: Readonly<Record<string, HostRequestHandler>>;
 	/** The output limits: memory kept per stream is derived from them. */
 	getOutputLimits?: () => { maxBytes?: number; maxLines?: number };
+	/** Where this Kernel's state is snapshotted, and whether a snapshot already on disk is restored at boot. */
+	snapshot?: KernelSnapshotTarget & { restore?: boolean };
 }
 
 /** Answers one `host_request`: resolves with the reply's result, rejects with its error. */
@@ -127,7 +164,49 @@ interface CellExecutionOptions {
 }
 
 /** Requests that run in order and end with a `done` frame. */
-type KernelRequest = { type: "execute"; code: string } | { type: "list_names" };
+type KernelRequest =
+	| { type: "execute"; code: string }
+	| { type: "list_names" }
+	| { type: "snapshot"; path: string; manifest_path: string; max_bytes?: number; max_variable_bytes?: number; prune_oversized: boolean }
+	| { type: "restore"; path: string };
+
+/** What the extension must tell the model about the state a Kernel started with. */
+export interface KernelRestoreOutcome {
+	/** The restore request succeeded; an empty `restored` means the payload held nothing usable. */
+	state?: KernelStateResult;
+	/** Why the restore failed; the Kernel kept its fresh namespace and the on-disk payload is untouched. */
+	error?: string;
+}
+
+function stateSkips(value: unknown): KernelStateSkip[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return value.flatMap((entry) => {
+		if (typeof entry !== "object" || entry === null) return [];
+		const row = entry as Record<string, unknown>;
+		if (typeof row.name !== "string") return [];
+		return [{ name: row.name, reason: typeof row.reason === "string" ? row.reason : "unknown" }];
+	});
+}
+
+function stateNames(value: unknown): string[] | undefined {
+	return Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : undefined;
+}
+
+/** The state fields a `done` event carries for a snapshot or restore request; undefined for a Cell. */
+function stateFromDone(event: Record<string, unknown>): KernelStateResult | undefined {
+	const saved = stateNames(event.saved);
+	const restored = stateNames(event.restored);
+	const skipped = stateSkips(event.skipped);
+	const failed = stateSkips(event.failed);
+	const pruned = stateNames(event.pruned);
+	const bytes = typeof event.bytes === "number" ? event.bytes : undefined;
+	const background = typeof event.background === "boolean" ? event.background : undefined;
+	const reason = typeof event.reason === "string" ? event.reason : undefined;
+	if (saved === undefined && restored === undefined && skipped === undefined && failed === undefined && pruned === undefined && bytes === undefined && reason === undefined) {
+		return undefined;
+	}
+	return { saved, restored, skipped, failed, pruned, bytes, background, reason };
+}
 
 interface ActiveCell {
 	id: string;
@@ -141,6 +220,7 @@ interface ActiveCell {
 	result?: string;
 	error?: CellError;
 	names?: string[];
+	state?: KernelStateResult;
 	/** Its tool call already returned (aborted); the Cell stays active until its `done`. */
 	settled: boolean;
 	/** Resolves when the Cell is no longer active. */
@@ -167,6 +247,8 @@ export class KernelClient {
 	private readyChild?: ChildProcess;
 	/** Out-of-band requests (`bash_activity`), answered by a `done` with their id; undefined when the Kernel is gone. */
 	private readonly outOfBand = new Map<string, (frame: Record<string, unknown> | undefined) => void>();
+	/** What the boot-time restore reported; kept until the extension takes it for its notice. */
+	private restoreOutcome?: KernelRestoreOutcome;
 
 	constructor(private readonly options: KernelClientOptions) {
 		this.background = this.newBuffer();
@@ -200,6 +282,47 @@ export class KernelClient {
 	async execute(code: string, options?: CellExecutionOptions): Promise<CellResult> {
 		await this.start();
 		return this.request({ type: "execute", code }, options);
+	}
+
+	/**
+	 * Write the namespace to `target`. Serialised with Cells like any other request; a name the runtime
+	 * cannot carry is reported in `state.skipped` instead of failing the request.
+	 */
+	async snapshotState(target: KernelSnapshotTarget): Promise<CellResult> {
+		await this.start();
+		return this.request({
+			type: "snapshot",
+			path: target.path,
+			manifest_path: target.manifestPath,
+			...(target.maxBytes === undefined ? {} : { max_bytes: target.maxBytes }),
+			...(target.maxVariableBytes === undefined ? {} : { max_variable_bytes: target.maxVariableBytes }),
+			// Never prune the live namespace: a name too big to save stays alive in the Kernel.
+			prune_oversized: false,
+		});
+	}
+
+	/** Revive a snapshot into the running namespace. */
+	async restoreState(path: string): Promise<CellResult> {
+		await this.start();
+		return this.request({ type: "restore", path });
+	}
+
+	/** A restore is an optimisation, never a boot failure: a broken payload leaves a fresh Kernel. */
+	private async restoreBeforeBootstrap(path: string): Promise<KernelRestoreOutcome> {
+		try {
+			const result = await this.request({ type: "restore", path });
+			if (result.status === "ok") return { state: result.state };
+			return { error: result.error?.evalue ?? "restore failed" };
+		} catch (error) {
+			return { error: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	/** What the boot-time restore reported, once. */
+	takeRestoreOutcome(): KernelRestoreOutcome | undefined {
+		const outcome = this.restoreOutcome;
+		this.restoreOutcome = undefined;
+		return outcome;
 	}
 
 	/**
@@ -302,6 +425,10 @@ export class KernelClient {
 			);
 			if (protocol !== REPL_PROTOCOL_VERSION) {
 				throw new Error(`Kernel runtime speaks protocol ${protocol}, expected ${REPL_PROTOCOL_VERSION}`);
+			}
+			if (this.options.snapshot?.restore) {
+				// Before the bootstrap: it refreshes live handles over whatever the snapshot revived.
+				this.restoreOutcome = await this.restoreBeforeBootstrap(this.options.snapshot.path);
 			}
 			if (this.options.bootstrapCode) {
 				const result = await this.request({ type: "execute", code: this.options.bootstrapCode });
@@ -412,6 +539,12 @@ export class KernelClient {
 			};
 		} else if (type === "done") {
 			if (Array.isArray(event.names)) cell.names = event.names.filter((n) => typeof n === "string");
+			const state = stateFromDone(event);
+			if (state) cell.state = state;
+			else if (typeof event.reason === "string" && event.status !== "ok") {
+				// A state request that fails sends its reason here without an error event.
+				cell.error = { ename: "KernelError", evalue: event.reason, traceback: [] };
+			}
 			this.clearActive();
 			this.settle(cell, event.status === "ok" && !cell.error ? "ok" : "error");
 		}
@@ -465,6 +598,7 @@ export class KernelClient {
 			result: cell.result,
 			error: cell.error,
 			names: cell.names,
+			state: cell.state,
 			status: cell.signal?.aborted ? "aborted" : status,
 			durationMs: Date.now() - cell.started,
 		};

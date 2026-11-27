@@ -23,6 +23,8 @@ export const DEFAULT_PACKAGES: readonly { requirement: string; label: string; pr
 	{ requirement: "pydantic", label: "pydantic" },
 	{ requirement: "tyro", label: "tyro" },
 	{ requirement: "pillow", label: "PIL (Pillow)" },
+	// State snapshots are on by default (ADR 0009), so the runtime's dill path must be importable.
+	{ requirement: "dill", label: "dill" },
 ];
 
 export const DEFAULT_PACKAGE_REQUIREMENTS: readonly string[] = DEFAULT_PACKAGES.map((p) => p.requirement);

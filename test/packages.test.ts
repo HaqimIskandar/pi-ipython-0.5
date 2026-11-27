@@ -26,7 +26,7 @@ test("by default the Kernel has the default packages, pre-imports the common one
 	const prompt = await systemPrompt(h);
 	expect(prompt).toContain("  - packages: np, pd, requests, httpx, yaml\n");
 	expect(prompt).toContain(
-		"- Other Kernel packages: tomli, dotenv (python-dotenv), scipy, bs4 (Beautiful Soup), lxml, pydantic, tyro, PIL (Pillow). "
+		"- Other Kernel packages: tomli, dotenv (python-dotenv), scipy, bs4 (Beautiful Soup), lxml, pydantic, tyro, PIL (Pillow), dill. "
 			+ `${INSTALL_HINT}\n`,
 	);
 	expect(prompt).toContain("Kernel packages serve Cells only.");
@@ -180,3 +180,9 @@ test("a configured package that fails to install fails the Kernel start and name
 	expect(resultText(r!)).toContain("pi-ipython-no-such-package-48");
 	expect(resultText(r!)).toContain("python.packages");
 }, 60_000);
+
+test("the default package set can snapshot the namespace", async () => {
+	const { DEFAULT_PACKAGE_REQUIREMENTS } = await import("../src/kernel/packages.ts");
+	// Snapshots are on by default, so every default Kernel venv must be able to import dill.
+	expect(DEFAULT_PACKAGE_REQUIREMENTS).toContain("dill");
+});
