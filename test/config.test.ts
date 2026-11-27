@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { loadConfig } from "../src/config.ts";
@@ -19,7 +20,9 @@ test("README config defaults match a session without config files", async () => 
 	expect(example, "README defaults JSON block").not.toBeNull();
 	expect(JSON.parse(example![1]!)).toEqual(config);
 
-	const documented = Object.fromEntries([...readme.matchAll(/^\| (`[^|]+`) \| ([^|]+) \|/gm)]
+	// Only the Configuration table lists config keys: other tables (tool exposure) match the same shape.
+	const configSection = /^## Configuration\r?\n([\s\S]*?)(?=^## )/m.exec(readme)?.[1] ?? "";
+	const documented = Object.fromEntries([...configSection.matchAll(/^\| (`[^|]+`) \| ([^|]+) \|/gm)]
 		.flatMap(([, keys, defaults]) => keys!.split(" / ").map((key, i) => {
 			const value = defaults!.split(" / ")[i]!.match(/^`([^\x60]+)`/)?.[1];
 			return [key.slice(1, -1), value === undefined ? defaults : JSON.parse(value)];
@@ -35,6 +38,37 @@ test("README config defaults match a session without config files", async () => 
 		}
 	}
 	expect(documented).toEqual(expected);
+});
+
+/** Load a config from a throwaway agent dir and cwd, so no session or Kernel is needed. */
+function loadFrom(global: unknown, project?: unknown, projectTrusted = false) {
+	const root = mkdtempSync(join(tmpdir(), "pi-ipython-config-"));
+	const agentDir = join(root, "agent");
+	const cwd = join(root, "cwd");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(join(agentDir, "pi-ipython.json"), JSON.stringify(global));
+	if (project !== undefined) writeFileSync(join(cwd, ".pi", "pi-ipython.json"), JSON.stringify(project));
+	return loadConfig(cwd, agentDir, projectTrusted);
+}
+
+test("snapshot is on by default", () => {
+	const { config, errors } = loadFrom({});
+	expect(config.snapshot).toEqual({ enabled: true });
+	expect(errors).toEqual([]);
+});
+
+test.each([["global", { snapshot: { enabled: false } }, undefined], ["project", {}, { snapshot: { enabled: false } }]])(
+	"an explicit %s snapshot false turns snapshots off",
+	(_where, global, project) => {
+		expect(loadFrom(global, project, true).config.snapshot).toEqual({ enabled: false });
+	},
+);
+
+test("an invalid snapshot value is reported and the default is retained", () => {
+	const { config, errors } = loadFrom({}, { snapshot: { enabled: "no" } }, true);
+	expect(config.snapshot).toEqual({ enabled: true });
+	expect(errors).toEqual([expect.stringContaining('"snapshot.enabled" must be true or false')]);
 });
 
 const managedVenv = defaultKernelVenv();

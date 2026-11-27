@@ -266,13 +266,14 @@ Project values override global values key by key, with these exceptions:
 
 pi-ipython reports bad values and unknown keys with the file and the key, and skips the invalid entry. If an invalid `systemPrompt` value wins the merge, both placement settings fall back to their defaults.
 
-These are the defaults:
+Defaults:
 
 ```json
 {
 	"confirmEachCell": false,
 	"backgroundNotices": true,
 	"parallelWorkPrompt": true,
+	"snapshot": { "enabled": true },
 	"python": { "source": "uv", "version": "3.13", "defaultPackages": true, "packages": [] },
 	"output": { "maxBytes": 51200, "maxLines": 2000 },
 	"commandLog": { "maxBytes": 33554432 },
@@ -290,6 +291,7 @@ These are the defaults:
 |---|---|---|
 | `confirmEachCell` | `false` | Asks you to approve each Cell before it runs. |
 | `backgroundNotices` | `true` | Sends the model a notice when a Background command finishes. See [Background-command notices](#background-command-notices). TUI and RPC modes only. |
+| `snapshot.enabled` | `true` | Saves the Kernel's Python state after a Cell and restores it when the session resumes. See [State survives a restart](#state-survives-a-restart). |
 | `parallelWorkPrompt` | `true` | Includes guidance for parallel commands, waiting, and concurrent Bridged calls. `backgroundNotices` controls Background-command notices separately. |
 | `python.source` | `"uv"` | `"uv"` uses a separate environment that uv manages. `"project"` uses `<cwd>/.venv`, so Cells can import your project's packages. `"project"` doesn't need uv. |
 | `python.version` | `"3.13"` | Python version for the uv environment. Must be 3.11 or newer. |
